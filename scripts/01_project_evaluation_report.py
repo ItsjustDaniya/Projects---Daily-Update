@@ -128,6 +128,7 @@ def to_ist_naive(col: pd.Series) -> pd.Series:
     return dt
 def parse_and_clean(df: pd.DataFrame) -> pd.DataFrame:
     df.columns = df.columns.str.strip()
+    df["user_id"] = df["user_id"].astype(str).str.strip()
     df = df[df["Submission Time"].astype(str).str.strip().ne("")].copy()
     df["submission_dt"]   = to_ist_naive(df["Submission Time"])
     df["feedback_dt"]     = to_ist_naive(df["feedback_given_time"])
@@ -159,49 +160,32 @@ def _build_submitted_base(df: pd.DataFrame) -> pd.DataFrame:
     return base
 PENDING_CUTOFF_DATE  = pd.Timestamp("2025-01-01")
 OUTPUT_SHEET_PENDING = "pending_raw"
-def pending_as_of(submitted: pd.DataFrame, as_of_date: pd.Timestamp, module: str) -> int:
-    """
-    Count students with a genuinely pending evaluation for `module` as of `as_of_date`.
-    (Latest un-evaluated submission per student, not superseded by a later evaluation,
-     and the student hasn't already passed the module.)
-    """
-    mod_sub = submitted[
-        (submitted["Module_name"] == module) &
-        (submitted["submission_date"] >= PENDING_CUTOFF_DATE) &
-        (submitted["submission_date"] < as_of_date)
+def latest_pending(submitted: pd.DataFrame, cutoff: pd.Timestamp) -> pd.DataFrame:
+    """One pending learner per module, using an exclusive IST cutoff."""
+    rows = submitted.loc[
+        submitted["submission_dt"].ge(PENDING_CUTOFF_DATE)
+        & submitted["submission_dt"].lt(cutoff)
     ].copy()
-    if mod_sub.empty:
-        return 0
-    mod_sub["is_evaluated"] = (
-        mod_sub["marks_submission_level"].notna() &
-        mod_sub["feedback_date"].notna() &
-        (mod_sub["feedback_date"] <= as_of_date)
-    )
-    latest_eval_date = (
-        mod_sub[mod_sub["is_evaluated"]]
-        .groupby("user_id")["submission_date"].max()
-        .rename("latest_eval_date")
-    )
-    mod_sub = mod_sub.join(latest_eval_date, on="user_id")
-    mod_sub["latest_eval_date"] = mod_sub["latest_eval_date"].fillna(pd.NaT)
-    unevaluated = mod_sub[~mod_sub["is_evaluated"]].copy()
-    unevaluated = unevaluated[
-        unevaluated["latest_eval_date"].isna() |
-        (unevaluated["submission_date"] > unevaluated["latest_eval_date"])
-    ]
-    passed = set(
-        mod_sub[
-            mod_sub["marks_obtained"].notna() &
-            (mod_sub["marks_obtained"] >= SCORE_PASS_THRESHOLD)
-        ]["user_id"].unique()
-    )
-    unevaluated = unevaluated[~unevaluated["user_id"].isin(passed)]
-    if unevaluated.empty:
-        return 0
-    latest_unevaluated = (
-        unevaluated.sort_values("submission_date").groupby("user_id").tail(1)
-    )
-    return latest_unevaluated["user_id"].nunique()
+    rows["user_id"] = rows["user_id"].astype(str).str.strip()
+    rows = rows.loc[~rows["user_id"].isin(["", "nan", "None"])].copy()
+    keys = ["Module_name", "user_id"]
+    rows["_sid"] = pd.to_numeric(rows["submission_id"], errors="coerce")
+    # A score can be inherited from an older attempt. Only a completed
+    # feedback record on this submission closes it, including zero scores.
+    rows["_done"] = rows["feedback_dt"].ge(rows["submission_dt"]) & rows["feedback_dt"].lt(cutoff)
+    rows["latest_eval_date"] = rows["submission_date"].where(rows["_done"])
+    rows["latest_eval_date"] = rows.groupby(keys)["latest_eval_date"].transform("max")
+    latest = rows.sort_values(
+        ["submission_dt", "_sid", "_done", "feedback_dt"],
+        na_position="first", kind="stable"
+    ).drop_duplicates(keys, keep="last")
+    pending = latest.loc[~latest["_done"]].copy()
+    pending["marks_obtained"] = float("nan")
+    return pending
+
+def pending_as_of(submitted: pd.DataFrame, as_of_date: pd.Timestamp, module: str) -> int:
+    return len(latest_pending(submitted.loc[submitted["Module_name"].eq(module)], as_of_date))
+
 def _in_window(series: pd.Series, start_h: int, end_h: int) -> pd.Series:
     h = series.dt.hour
     return (h >= start_h) & (h < end_h)
@@ -211,66 +195,15 @@ def _in_window(series: pd.Series, start_h: int, end_h: int) -> pd.Series:
 def build_pending_raw(df: pd.DataFrame) -> pd.DataFrame:
     submitted = _build_submitted_base(df)
     as_of     = pd.Timestamp.now(tz=IST).normalize().tz_localize(None)
-    all_rows  = []
-    for mod in REPORT_MODULES:
-        mod_sub = submitted[
-            (submitted["Module_name"] == mod) &
-            (submitted["submission_date"] >= PENDING_CUTOFF_DATE)
-        ].copy()
-        if mod_sub.empty:
-            continue
-        mod_sub["is_evaluated"] = (
-            mod_sub["marks_submission_level"].notna() &
-            mod_sub["feedback_date"].notna() &
-            (mod_sub["feedback_date"] <= as_of)
-        )
-        passed = set(
-            mod_sub[
-                mod_sub["marks_obtained"].notna() &
-                (mod_sub["marks_obtained"] >= SCORE_PASS_THRESHOLD)
-            ]["user_id"].unique()
-        )
-        before_today = mod_sub[mod_sub["submission_date"] < as_of].copy()
-        latest_eval_date = (
-            before_today[before_today["is_evaluated"]]
-            .groupby("user_id")["submission_date"].max()
-            .rename("latest_eval_date")
-        )
-        before_today = before_today.join(latest_eval_date, on="user_id")
-        before_today["latest_eval_date"] = before_today["latest_eval_date"].fillna(pd.NaT)
-        unevaluated = before_today[~before_today["is_evaluated"]].copy()
-        unevaluated = unevaluated[
-            unevaluated["latest_eval_date"].isna() |
-            (unevaluated["submission_date"] > unevaluated["latest_eval_date"])
-        ]
-        unevaluated = unevaluated[~unevaluated["user_id"].isin(passed)]
-        if not unevaluated.empty:
-            pending_old = (
-                unevaluated.sort_values("submission_date").groupby("user_id").tail(1)
-            ).copy()
-            pending_old["pending_type"] = "Pending"
-            all_rows.append(pending_old)
-        today_subs = mod_sub[
-            (mod_sub["submission_date"] == as_of) &
-            (~mod_sub["is_evaluated"]) &
-            (~mod_sub["user_id"].isin(passed))
-        ].copy()
-        if not today_subs.empty:
-            new_subs = (
-                today_subs.sort_values("submission_dt").groupby("user_id").tail(1)
-            ).copy()
-            new_subs["pending_type"]     = "New Submission"
-            new_subs["latest_eval_date"] = pd.NaT
-            all_rows.append(new_subs)
-    if not all_rows:
-        return pd.DataFrame()
-    result = pd.concat(all_rows, ignore_index=True)
+    result = latest_pending(submitted, as_of + pd.Timedelta(days=1))
+    result["pending_type"] = "Pending"
+    result.loc[result["submission_date"].eq(as_of), "pending_type"] = "New Submission"
     total_subs = (
         submitted.groupby(["user_id", "Module_name"]).size()
         .rename("total_submissions").reset_index()
     )
     result = result.merge(total_subs, on=["user_id", "Module_name"], how="left")
-    result["Submission Time"]  = pd.to_datetime(result["Submission Time"], errors="coerce").dt.strftime("%Y-%m-%d %H:%M:%S")
+    result["Submission Time"]  = result["submission_dt"].dt.strftime("%Y-%m-%d %H:%M:%S")
     result["submission_date"]  = result["submission_date"].astype(str)
     result["latest_eval_date"] = result["latest_eval_date"].astype(str).replace("NaT", "Never evaluated")
     output = result[[
