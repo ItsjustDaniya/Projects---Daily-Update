@@ -111,7 +111,7 @@ RESUB_BUCKETS = [
 # CELL 3 — Load data from Google Sheets
 # ─────────────────────────────────────────────────────────────────────────────
 def load_from_gsheets() -> pd.DataFrame:
-    spreadsheet = safe_open_sheet(SPREADSHEET_NAME_2)
+    spreadsheet = safe_open_by_key("1gUshIBjLIVh4CqhVACVirqkPuHx6muCZIvXcXRY9qG4")
     worksheet   = spreadsheet.worksheet(MENTOR_SHEET)
     print(f"✓ Connected to '{SPREADSHEET_NAME_2}' → '{MENTOR_SHEET}'")
     records = worksheet.get_all_records(numericise_ignore=["all"])
@@ -132,6 +132,14 @@ def parse_and_clean(df: pd.DataFrame) -> pd.DataFrame:
     df = df[df["Submission Time"].astype(str).str.strip().ne("")].copy()
     df["submission_dt"]   = to_ist_naive(df["Submission Time"])
     df["feedback_dt"]     = to_ist_naive(df["feedback_given_time"])
+    # The same submission may occur in overlapping extracts. Prefer its
+    # most recent completed feedback and count the submission only once.
+    sid = df["submission_id"].astype("string").str.strip()
+    df = df.loc[sid.notna() & sid.ne("")].copy()
+    df["submission_id"] = sid.loc[df.index]
+    df = (df.sort_values(["feedback_dt", "submission_dt"], na_position="first", kind="stable")
+          .drop_duplicates("submission_id", keep="last").sort_index())
+    print(f"Unique submissions: {len(df):,}")
     df["submission_date"] = df["submission_dt"].dt.normalize()
     df["feedback_date"]   = df["feedback_dt"].dt.normalize()
     df["mentor_name"]       = df["mentor_name"].astype(str).str.strip()
@@ -173,7 +181,7 @@ def latest_pending(submitted: pd.DataFrame, cutoff: pd.Timestamp) -> pd.DataFram
     # A score can be inherited from an older attempt. Only a completed
     # feedback record on this submission closes it, including zero scores.
     rows["_done"] = rows["feedback_dt"].ge(rows["submission_dt"]) & rows["feedback_dt"].lt(cutoff)
-    rows["latest_eval_date"] = rows["submission_date"].where(rows["_done"])
+    rows["latest_eval_date"] = rows["feedback_date"].where(rows["_done"])
     rows["latest_eval_date"] = rows.groupby(keys)["latest_eval_date"].transform("max")
     latest = rows.sort_values(
         ["submission_dt", "_sid", "_done", "feedback_dt"],
