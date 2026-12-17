@@ -426,6 +426,16 @@ def _get_or_create_tab(spreadsheet, tab_name: str):
         return spreadsheet.add_worksheet(title=tab_name, rows=5000, cols=60)
 def push_to_sheets(daily_report, mentor_report, pending_report) -> None:
     sheet = safe_open_by_key(OUTPUT_SHEET_KEY)
+    # Preserve existing Looker column positions even when a mentor has no evaluations.
+    existing = sheet.worksheet(OUTPUT_SHEET_DAILY).row_values(1)
+    mentor_headers = list(dict.fromkeys(h for h in existing if h.startswith('By ')))
+    legacy = 'By Palash Tripathi'
+    anchor = 'By Poorvi Bafna Bafna'
+    if legacy not in mentor_headers and anchor in mentor_headers:
+        mentor_headers.insert(mentor_headers.index(anchor), legacy)
+    base = [h for h in daily_report.columns if not h.startswith('By ')]
+    added = [h for h in daily_report.columns if h.startswith('By ') and h not in mentor_headers]
+    daily_report = daily_report.reindex(columns=base + mentor_headers + added, fill_value=0)
     import numbers, datetime
     requests = []
     def cell(v):
@@ -447,10 +457,18 @@ def push_to_sheets(daily_report, mentor_report, pending_report) -> None:
         if len(data) + 1 > ws.row_count or len(data.columns) > ws.col_count:
             ws.resize(rows=max(ws.row_count, len(data)+1), cols=max(ws.col_count, len(data.columns)))
         rows = [{'values': [cell(v) for v in row]} for row in [list(data.columns), *data.itertuples(index=False, name=None)]]
-        requests.append({'updateCells': {'range': {'sheetId': ws.id, 'startRowIndex': 0, 'startColumnIndex': 0, 'endColumnIndex': len(data.columns)}, 'rows': rows, 'fields': 'userEnteredValue,userEnteredFormat.numberFormat'}})
+        width = len(data.columns)
+        if tab == OUTPUT_SHEET_DAILY:
+            old = ws.row_values(1)
+            if any(h and not h.startswith('By ') for h in old[width:]):
+                raise ValueError('Unexpected non-mentor column beyond daily report')
+            width = max(width, len(old))
+        requests.append({'updateCells': {'range': {'sheetId': ws.id, 'startRowIndex': 0, 'startColumnIndex': 0, 'endColumnIndex': width}, 'rows': rows, 'fields': 'userEnteredValue,userEnteredFormat.numberFormat'}})
         print(f'Validated {tab}: {len(data)} rows')
     sheet.batch_update({'requests': requests})
-    print('Published all three tabs atomically')
+    if sheet.worksheet(OUTPUT_SHEET_DAILY).row_values(1) != list(daily_report.columns):
+        raise ValueError('Daily summary header verification failed')
+    print('Published all three tabs atomically and verified daily headers')
 # ─────────────────────────────────────────────────────────────────────────────
 # CELL 10 — CLI argument parsing
 # ─────────────────────────────────────────────────────────────────────────────
