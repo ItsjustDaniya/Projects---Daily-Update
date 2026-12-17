@@ -126,19 +126,22 @@ def to_ist_naive(col: pd.Series) -> pd.Series:
     if dt.dt.tz is not None:
         dt = dt.dt.tz_convert(IST).dt.tz_localize(None)
     return dt
+PROJECT_KEYS = ['user_id', 'course_id', 'assignment_id', 'question_id']
 def parse_and_clean(df: pd.DataFrame) -> pd.DataFrame:
     df.columns = df.columns.str.strip()
     df["user_id"] = df["user_id"].astype(str).str.strip()
     df = df[df["Submission Time"].astype(str).str.strip().ne("")].copy()
     df["submission_dt"]   = to_ist_naive(df["Submission Time"])
     df["feedback_dt"]     = to_ist_naive(df["feedback_given_time"])
-    # The same submission may occur in overlapping extracts. Prefer its
-    # most recent completed feedback and count the submission only once.
-    sid = df["submission_id"].astype("string").str.strip()
-    df = df.loc[sid.notna() & sid.ne("")].copy()
-    df["submission_id"] = sid.loc[df.index]
-    df = (df.sort_values(["feedback_dt", "submission_dt"], na_position="first", kind="stable")
-          .drop_duplicates("submission_id", keep="last").sort_index())
+    for col in PROJECT_KEYS + ['submission_id']:
+        df[col] = df[col].astype('string').str.strip()
+        if df[col].isna().any() or df[col].isin(['', 'nan', 'None']).any():
+            raise ValueError(f'Missing {col}')
+    df['_sid'] = pd.to_numeric(df['submission_id'], errors='raise')
+    if df.empty or df['_sid'].duplicated().any() or df['submission_dt'].isna().any():
+        raise ValueError('Invalid or duplicate submissions. Retaining previous report.')
+    df = df.sort_values(['submission_dt', '_sid']).copy()
+    df['attempt_number'] = df.groupby(PROJECT_KEYS).cumcount() + 1
     print(f"Unique submissions: {len(df):,}")
     df["submission_date"] = df["submission_dt"].dt.normalize()
     df["feedback_date"]   = df["feedback_dt"].dt.normalize()
@@ -147,9 +150,9 @@ def parse_and_clean(df: pd.DataFrame) -> pd.DataFrame:
     df["Module_name"]       = df["Module_name"].astype(str).str.strip()
     df["marks_obtained"]         = pd.to_numeric(df["marks_obtained"],         errors="coerce")
     df["marks_submission_level"] = pd.to_numeric(df["marks_submission_level"], errors="coerce")
-    df["is_new_submission"] = df["marks_submission_level"] == 1
-    df["is_resubmission"]   = df["marks_submission_level"] > 1
-    df["score_passed"]      = df["marks_obtained"] >= SCORE_PASS_THRESHOLD
+    df["is_new_submission"] = df["attempt_number"] == 1
+    df["is_resubmission"]   = df["attempt_number"] > 1
+    df["score_passed"]      = df["marks_submission_level"] >= SCORE_PASS_THRESHOLD
     df = df[df["Module_name"].isin(REPORT_MODULES)].copy()
     print(f"✓ After cleaning: {len(df):,} rows  |  Modules: {df['Module_name'].unique().tolist()}")
     return df
@@ -169,26 +172,29 @@ def _build_submitted_base(df: pd.DataFrame) -> pd.DataFrame:
 PENDING_CUTOFF_DATE  = pd.Timestamp("2025-01-01")
 OUTPUT_SHEET_PENDING = "pending_raw"
 def latest_pending(submitted: pd.DataFrame, cutoff: pd.Timestamp) -> pd.DataFrame:
-    """One pending learner per module, using an exclusive IST cutoff."""
+    """One pending record per learner and project question, using an exclusive IST cutoff."""
     rows = submitted.loc[
-        submitted["submission_dt"].ge(PENDING_CUTOFF_DATE)
-        & submitted["submission_dt"].lt(cutoff)
+        submitted["submission_dt"].lt(cutoff)
     ].copy()
     rows["user_id"] = rows["user_id"].astype(str).str.strip()
     rows = rows.loc[~rows["user_id"].isin(["", "nan", "None"])].copy()
-    keys = ["Module_name", "user_id"]
+    keys = PROJECT_KEYS
     rows["_sid"] = pd.to_numeric(rows["submission_id"], errors="coerce")
     # A score can be inherited from an older attempt. Only a completed
     # feedback record on this submission closes it, including zero scores.
     rows["_done"] = rows["feedback_dt"].ge(rows["submission_dt"]) & rows["feedback_dt"].lt(cutoff)
     rows["latest_eval_date"] = rows["feedback_date"].where(rows["_done"])
+    rows = rows.sort_values(['submission_dt', '_sid'])
+    rows['_prior'] = rows['marks_submission_level'].where(rows['_done'])
+    rows['_prior'] = rows.groupby(keys)['_prior'].ffill()
     rows["latest_eval_date"] = rows.groupby(keys)["latest_eval_date"].transform("max")
     latest = rows.sort_values(
         ["submission_dt", "_sid", "_done", "feedback_dt"],
         na_position="first", kind="stable"
     ).drop_duplicates(keys, keep="last")
     pending = latest.loc[~latest["_done"]].copy()
-    pending["marks_obtained"] = float("nan")
+    pending = pending.loc[pending['submission_dt'].ge(PENDING_CUTOFF_DATE)].copy()
+    pending['marks_obtained'] = pending['_prior']
     return pending
 
 def pending_as_of(submitted: pd.DataFrame, as_of_date: pd.Timestamp, module: str) -> int:
@@ -206,11 +212,7 @@ def build_pending_raw(df: pd.DataFrame) -> pd.DataFrame:
     result = latest_pending(submitted, as_of + pd.Timedelta(days=1))
     result["pending_type"] = "Pending"
     result.loc[result["submission_date"].eq(as_of), "pending_type"] = "New Submission"
-    total_subs = (
-        submitted.groupby(["user_id", "Module_name"]).size()
-        .rename("total_submissions").reset_index()
-    )
-    result = result.merge(total_subs, on=["user_id", "Module_name"], how="left")
+    result['total_submissions'] = result['attempt_number']
     result["Submission Time"]  = result["submission_dt"].dt.strftime("%Y-%m-%d %H:%M:%S")
     result["submission_date"]  = result["submission_date"].astype(str)
     result["latest_eval_date"] = result["latest_eval_date"].astype(str).replace("NaT", "Never evaluated")
@@ -233,7 +235,7 @@ def build_daily_summary(
     night      = sub[_in_window(sub["submission_dt"], NIGHT_START_H, NIGHT_END_H)]
     day        = sub[_in_window(sub["submission_dt"], DAY_START_H, 24)]
     evaluated  = df[
-        df["marks_submission_level"].notna() &
+        df["Evaluation Status"].eq("evaluated") &
         df["feedback_dt"].notna()
     ].copy()
     submitted_base = _build_submitted_base(df)
@@ -306,7 +308,7 @@ def build_mentor_deep_dive(
     target_date: "pd.Timestamp | None" = None,
 ) -> pd.DataFrame:
     evaluated = df[
-        df["marks_submission_level"].notna() &
+        df["Evaluation Status"].eq("evaluated") &
         df["feedback_dt"].notna() &
         df["mentor_name"].notna() &
         df["mentor_name"].ne("") &
@@ -319,8 +321,8 @@ def build_mentor_deep_dive(
     for (mod, mentor, fdate), grp in evaluated.groupby(
         ["Module_name", "mentor_name", "feedback_date"]
     ):
-        g_lvl      = grp["marks_submission_level"]
-        scores     = grp["marks_obtained"].dropna()
+        g_lvl      = grp["attempt_number"]
+        scores     = grp["marks_submission_level"].dropna()
         new_subs   = int((g_lvl == 1).sum())
         total_resub= int((g_lvl > 1).sum())
         total      = len(grp)
@@ -422,15 +424,31 @@ def _get_or_create_tab(spreadsheet, tab_name: str):
         return spreadsheet.add_worksheet(title=tab_name, rows=5000, cols=60)
 def push_to_sheets(daily_report, mentor_report, pending_report) -> None:
     sheet = safe_open_by_key(OUTPUT_SHEET_KEY)
+    import numbers, datetime
+    requests = []
+    def cell(v):
+        if pd.isna(v) or str(v) == '':
+            return {}
+        if isinstance(v, (pd.Timestamp, datetime.datetime, datetime.date)):
+            v = (pd.Timestamp(v) - pd.Timestamp('1899-12-30')) / pd.Timedelta(days=1)
+            return {'userEnteredValue': {'numberValue': float(v)}, 'userEnteredFormat': {'numberFormat': {'type': 'DATE', 'pattern': 'yyyy-mm-dd'}}}
+        val = {'numberValue': float(v)} if isinstance(v, numbers.Real) else {'stringValue': str(v)}
+        return {'userEnteredValue': val}
     for tab, data in [
         (OUTPUT_SHEET_DAILY,   daily_report),
         (OUTPUT_SHEET_MENTOR,  mentor_report),
         (OUTPUT_SHEET_PENDING, pending_report),
     ]:
         ws = _get_or_create_tab(sheet, tab)
-        ws.clear()
-        set_with_dataframe(ws, data, include_index=False, include_column_header=True)
-        print(f"  ✓ Written {len(data)} rows to tab '{tab}'")
+        if data.columns.duplicated().any() or not len(data.columns) or (data.empty and tab != OUTPUT_SHEET_PENDING):
+            raise ValueError(f'Invalid output for {tab}')
+        if len(data) + 1 > ws.row_count or len(data.columns) > ws.col_count:
+            ws.resize(rows=max(ws.row_count, len(data)+1), cols=max(ws.col_count, len(data.columns)))
+        rows = [{'values': [cell(v) for v in row]} for row in [list(data.columns), *data.itertuples(index=False, name=None)]]
+        requests.append({'updateCells': {'range': {'sheetId': ws.id, 'startRowIndex': 0, 'startColumnIndex': 0, 'endColumnIndex': len(data.columns)}, 'rows': rows, 'fields': 'userEnteredValue,userEnteredFormat.numberFormat'}})
+        print(f'Validated {tab}: {len(data)} rows')
+    sheet.batch_update({'requests': requests})
+    print('Published all three tabs atomically')
 # ─────────────────────────────────────────────────────────────────────────────
 # CELL 10 — CLI argument parsing
 # ─────────────────────────────────────────────────────────────────────────────
