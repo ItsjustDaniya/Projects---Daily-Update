@@ -122,7 +122,7 @@ def load_from_gsheets() -> pd.DataFrame:
 # CELL 4 — Parse & clean
 # ─────────────────────────────────────────────────────────────────────────────
 def to_ist_naive(col: pd.Series) -> pd.Series:
-    dt = pd.to_datetime(col, utc=False, errors="coerce")
+    dt = pd.to_datetime(col, format="mixed", utc=False, errors="coerce")
     if dt.dt.tz is not None:
         dt = dt.dt.tz_convert(IST).dt.tz_localize(None)
     return dt
@@ -147,6 +147,8 @@ def parse_and_clean(df: pd.DataFrame) -> pd.DataFrame:
     df["feedback_date"]   = df["feedback_dt"].dt.normalize()
     df["mentor_name"]       = df["mentor_name"].astype(str).str.strip()
     df["Evaluation Status"] = df["Evaluation Status"].astype(str).str.strip().str.lower()
+    if (df['Evaluation Status'].eq('evaluated') != df['feedback_dt'].notna()).any():
+        raise ValueError('Completed feedback and evaluation status differ')
     df["Module_name"]       = df["Module_name"].astype(str).str.strip()
     df["marks_obtained"]         = pd.to_numeric(df["marks_obtained"],         errors="coerce")
     df["marks_submission_level"] = pd.to_numeric(df["marks_submission_level"], errors="coerce")
@@ -211,7 +213,7 @@ def build_pending_raw(df: pd.DataFrame) -> pd.DataFrame:
     as_of     = pd.Timestamp.now(tz=IST).normalize().tz_localize(None)
     result = latest_pending(submitted, as_of + pd.Timedelta(days=1))
     result["pending_type"] = "Pending"
-    result.loc[result["submission_date"].eq(as_of), "pending_type"] = "New Submission"
+    result.loc[result["submission_date"].eq(as_of) & result["attempt_number"].eq(1), "pending_type"] = "New Submission"
     result['total_submissions'] = result['attempt_number']
     result["Submission Time"]  = result["submission_dt"].dt.strftime("%Y-%m-%d %H:%M:%S")
     result["submission_date"]  = result["submission_date"].astype(str)
@@ -327,8 +329,8 @@ def build_mentor_deep_dive(
         total_resub= int((g_lvl > 1).sum())
         total      = len(grp)
         count_pass = int(grp["score_passed"].sum())
-        count_fail = total - count_pass
-        pass_rate  = round(count_pass / total * 100, 1) if total > 0 else 0.0
+        count_fail = int((scores < SCORE_PASS_THRESHOLD).sum())
+        pass_rate  = round(count_pass / len(scores) * 100, 1) if len(scores) else None
         min_score  = float(scores.min())            if len(scores) > 0 else None
         max_score  = float(scores.max())            if len(scores) > 0 else None
         avg_score  = round(float(scores.mean()), 2) if len(scores) > 0 else None
