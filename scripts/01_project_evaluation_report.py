@@ -426,6 +426,16 @@ def _get_or_create_tab(spreadsheet, tab_name: str):
         return spreadsheet.add_worksheet(title=tab_name, rows=5000, cols=60)
 def push_to_sheets(daily_report, mentor_report, pending_report) -> None:
     sheet = safe_open_by_key(OUTPUT_SHEET_KEY)
+    # Preserve existing Looker column positions even when a mentor has no evaluations.
+    existing = sheet.worksheet(OUTPUT_SHEET_DAILY).row_values(1)
+    mentor_headers = list(dict.fromkeys(h for h in existing if h.startswith('By ')))
+    legacy = 'By Palash Tripathi'
+    anchor = 'By Poorvi Bafna Bafna'
+    if legacy not in mentor_headers and anchor in mentor_headers:
+        mentor_headers.insert(mentor_headers.index(anchor), legacy)
+    base = [h for h in daily_report.columns if not h.startswith('By ')]
+    added = [h for h in daily_report.columns if h.startswith('By ') and h not in mentor_headers]
+    daily_report = daily_report.reindex(columns=base + mentor_headers + added, fill_value=0)
     import numbers, datetime
     requests = []
     def cell(v):
