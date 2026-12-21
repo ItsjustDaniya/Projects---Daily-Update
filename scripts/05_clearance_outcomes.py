@@ -22,6 +22,7 @@ Metabase, so no METABASE_API_KEY is needed here.
 from datetime import timezone, timedelta
 import json
 import pandas as pd
+from common.batch_scope import filter_eligible_batches
 import gspread
 from gspread_dataframe import set_with_dataframe
 import os
@@ -132,7 +133,9 @@ def to_ist_naive(col: pd.Series) -> pd.Series:
     return dt
 
 def parse_and_clean(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
     df.columns = df.columns.str.strip()
+    df = filter_eligible_batches(df)
     if "user_id" not in df.columns and "User ID" in df.columns:
         df = df.rename(columns={"User ID": "user_id"})
     if "project_release_date" not in df.columns:

@@ -42,6 +42,7 @@ import os
 
 import numpy as np
 import pandas as pd
+from common.batch_scope import filter_eligible_batches
 import gspread
 from google.oauth2.service_account import Credentials
 from gspread_dataframe import set_with_dataframe, get_as_dataframe
@@ -113,7 +114,7 @@ def rank_submissions(df: pd.DataFrame,
     Returns a copy with `rank_col` inserted as the first column; all other
     columns and their original order are preserved.
     """
-    work = df.copy()
+    work = filter_eligible_batches(df)
 
     # 1) eliminate unevaluated submissions (the in-between ones disappear,
     #    so they never consume a rank position)
@@ -165,7 +166,8 @@ print(f"input rows           : {len(df_raw):,}")
 print(f"evaluated (ranked)   : {df_ranked[RANK_COL].notna().sum():,}")
 print(f"unranked (no sub id) : {df_ranked[RANK_COL].isna().sum():,}")
 print(f"student×question grps : {n_groups:,}")
-print(f"max attempts in a grp : {int(df_ranked[RANK_COL].max())}")
+max_attempts = df_ranked[RANK_COL].max()
+print(f"max attempts in a grp : {int(max_attempts) if pd.notna(max_attempts) else 0}")
 
 if WRITE_CSV_PATH:
     df_ranked.to_csv(WRITE_CSV_PATH, index=False)

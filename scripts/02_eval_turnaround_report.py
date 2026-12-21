@@ -31,6 +31,7 @@ import re
 import json
 from datetime import timezone, timedelta
 import pandas as pd
+from common.batch_scope import filter_eligible_batches
 import gspread
 from gspread_dataframe import set_with_dataframe
 import os
@@ -127,7 +128,9 @@ def to_ist_naive(col: pd.Series) -> pd.Series:
         dt = dt.dt.tz_convert(IST).dt.tz_localize(None)
     return dt
 def parse_and_clean(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
     df.columns = df.columns.str.strip()
+    df = filter_eligible_batches(df)
     df = df[df["Submission Time"].astype(str).str.strip().ne("")].copy()
     df["submission_dt"]          = to_ist_naive(df["Submission Time"])
     df["feedback_dt"]            = to_ist_naive(df["feedback_given_time"])

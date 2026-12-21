@@ -27,6 +27,7 @@ import argparse
 import json
 from datetime import timezone, timedelta
 import pandas as pd
+from common.batch_scope import filter_eligible_batches
 import gspread
 from gspread_dataframe import set_with_dataframe
 import os
@@ -128,7 +129,9 @@ def to_ist_naive(col: pd.Series) -> pd.Series:
     return dt
 PROJECT_KEYS = ['user_id', 'course_id', 'assignment_id', 'question_id']
 def parse_and_clean(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
     df.columns = df.columns.str.strip()
+    df = filter_eligible_batches(df)
     df["user_id"] = df["user_id"].astype(str).str.strip()
     df = df[df["Submission Time"].astype(str).str.strip().ne("")].copy()
     df["submission_dt"]   = to_ist_naive(df["Submission Time"])
